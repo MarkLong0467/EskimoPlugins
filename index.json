@@ -2355,10 +2355,23 @@
               "version": "*"
             }
           }
+        },
+        "4.2.0": {
+          "url": "https://raw.githubusercontent.com/MarkLong0467/EskimoPlugins/gh-pages/pool/marklong.always-animate@4.2.0.zip",
+          "sha256": "4cd70ccdc99dc56077ddac893c5be9e17e3b5362a63f64e9c7fe0d99e95c6650",
+          "size": 50597,
+          "dependencies": {
+            "valenced.api": {
+              "version": ">=1 <2"
+            },
+            "discord": {
+              "version": "*"
+            }
+          }
         }
       },
       "name": "Always Animate",
-      "description": "Keeps animated profile pictures, banners, server icons, avatar decorations (ears), emoji, stickers, GIFs and nameplates playing, including in the chat. Works inside Discord's native chat, which normal plugins cannot reach.",
+      "description": "Keeps animated profile pictures, avatar decorations, server icons, banners, emoji, stickers, GIFs and nameplates playing, including in the chat, with a switch for each. Can pause animations for a moment when switching chats or while scrolling.",
       "author": "MarkLong0467 (https://github.com/MarkLong0467 \"GitHub\")",
       "contributors": [
         "fluttershy_simper67 (the implementation: picture, emoji, sticker and cosmetic animation, the chat bridge and the native frame player for avatar decorations; Always Animate for Valenced 1.0.0-beta16)",
@@ -2366,7 +2379,7 @@
         "Found with the decompiled Discord app by Wumpus-Central (discord-mobile-datamining)"
       ],
       "channels": {
-        "latest": "4.1.5"
+        "latest": "4.2.0"
       }
     },
     "marklong.status-presets": {
