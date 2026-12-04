@@ -18,10 +18,11 @@ public final class AlwaysAnimateNative {
   private static final List<XC_MethodHook.Unhook> hooks = new ArrayList<XC_MethodHook.Unhook>();
   private static final Map<Object,Boolean> controllers = Collections.synchronizedMap(new WeakHashMap<Object,Boolean>());
   private static final Pattern AVATAR = Pattern.compile("^https://(?:cdn\\.discordapp\\.com|media\\.discordapp\\.net)/(?:avatars/[^/]+/|guilds/[^/]+/users/[^/]+/avatars/)a_[a-zA-Z0-9_]+\\.(?:gif|webp|png|avif|jpe?g)(?:[?#].*)?$");
-  private static final Pattern DISABLED = Pattern.compile("\"images\"\\s*:\\s*false");
   private static volatile boolean active;
   private static File storageDir;
-  private static boolean images = true;
+  // Animated avatars and avatar decorations each have their own switch; settings saved before 4.2.0 have one switch for
+  // both ("images"), which still counts while the new one was never set.
+  private static boolean avatars = true, decorationsOn = true;
   private static long checked, written;
   private static int builds, starts, errors;
   private static String state = "not-started";
@@ -53,6 +54,7 @@ public final class AlwaysAnimateNative {
     ImageProbe(Object object,String type,boolean play){view=new WeakReference<Object>(object);kind=type;playback=play;key=type+"@"+Integer.toHexString(System.identityHashCode(object));}
   }
   private static boolean ensureRunning(Object animation)throws Exception {
+    if(AnimationPause.paused())return false;
     try{if(Boolean.TRUE.equals(call(animation,"isRunning")))return false;}catch(NoSuchMethodException ignored){}
     call(animation,"start");starts++;return true;
   }
@@ -63,7 +65,7 @@ public final class AlwaysAnimateNative {
     Object view=probe.view.get();if(view==null)return;
     try {
       String before=animation==null?"n/a":running(animation);boolean restarted=false;
-      if(animation!=null && probe.playback && allowed() && Boolean.TRUE.equals(call(view,"isAttachedToWindow"))) {
+      if(animation!=null && probe.playback && (probe.kind.equals("author_avatar_decoration")?decorationsAllowed():avatarsAllowed()) && Boolean.TRUE.equals(call(view,"isAttachedToWindow"))) {
         controllers.put(controller,Boolean.TRUE);restarted=ensureRunning(animation);
         if(restarted){probe.restarts++;probe.lastStart=before+"->"+running(animation);}
         if(probe.kind.equals("author_avatar_decoration")) {
@@ -217,12 +219,18 @@ public final class AlwaysAnimateNative {
           InputStream in = new FileInputStream(settings);
           try { byte[] buf = new byte[1024]; int n; while ((n = in.read(buf)) != -1) out.write(buf,0,n); }
           finally { in.close(); }
-          images = !DISABLED.matcher(out.toString("UTF-8")).find();
-        } else images = true;
+          org.json.JSONObject o = new org.json.JSONObject(out.toString("UTF-8"));
+          boolean images = o.optBoolean("images", true);
+          avatars = o.has("avatars") ? o.optBoolean("avatars", true) : images;
+          decorationsOn = o.has("decorations") ? o.optBoolean("decorations", true) : images;
+          AnimationPause.scrollOn = o.optBoolean("pauseScroll", false);
+        } else { avatars = decorationsOn = true; }
       } catch (Exception ignored) { /* keep last valid setting */ }
     }
-    return images;
+    return avatars || decorationsOn;
   }
+  private static boolean avatarsAllowed() { return allowed() && avatars; }
+  private static boolean decorationsAllowed() { return allowed() && decorationsOn; }
   // R8 also renames the ImageRequest class, its getter and its fields. Its
   // android.net.Uri field type is stable and can be inspected without names.
   private static boolean requestContainsAvatar(Object value) {
@@ -273,7 +281,7 @@ public final class AlwaysAnimateNative {
     return null;
   }
   private static void startAnimation(Object controller) {
-    if (!allowed()) return;
+    if (!avatarsAllowed()) return;
     try {
       Object animation = animatable(controller);
       if (animation != null) { ensureRunning(animation); writeStatus(false); }
@@ -410,7 +418,7 @@ public final class AlwaysAnimateNative {
     return animated;
   }
   private static void playChatAvatar(Object messageView) {
-    if(!allowed())return;
+    if(!avatarsAllowed())return;
     try {
       Object context=call(messageView,"getContext");
       Object resources=call(messageView,"getResources");
@@ -523,7 +531,7 @@ public final class AlwaysAnimateNative {
     }
     void completed(String completed) {
       Object original=source.get();
-      if(original!=null && !closed && allowed() && url!=null && url.equals(completed)) {
+      if(original!=null && !closed && decorationsAllowed() && url!=null && url.equals(completed)) {
         loaded=true;attempts=0;decorationReady++;decorationFrameCount=player.frameCount;
         try{if(shown){takeAlpha(original);syncPresentation();}}catch(Exception e){decorationFailure(e);}
         writeStatus(false);
@@ -553,8 +561,8 @@ public final class AlwaysAnimateNative {
       if(name.equals("toString"))return "AlwaysAnimateDecorationListener";
       if(name.equals("onPreDraw")){try{syncPresentation();}catch(Exception e){decorationFailure(e);}return Boolean.TRUE;}
       try {
-        if(name.equals("onLayoutChange")){bounds();if(!shown && !closed && allowed())attach();}
-        if(name.equals("onViewAttachedToWindow") && !closed && allowed())attach();
+        if(name.equals("onLayoutChange")){bounds();if(!shown && !closed && decorationsAllowed())attach();}
+        if(name.equals("onViewAttachedToWindow") && !closed && decorationsAllowed())attach();
         if(name.equals("onViewDetachedFromWindow"))detach();
       }catch(Exception e){decorationFailure(e);}
       return null;
@@ -601,7 +609,7 @@ public final class AlwaysAnimateNative {
     }
     void syncPresentation() throws Exception {
       Object view=source.get();
-      boolean visible=!closed && allowed() && view!=null && Boolean.TRUE.equals(call(view,"isAttachedToWindow")) &&
+      boolean visible=!closed && decorationsAllowed() && view!=null && Boolean.TRUE.equals(call(view,"isAttachedToWindow")) &&
         ((Number)call(view,"getWidth")).intValue()>0 && ((Number)call(view,"getHeight")).intValue()>0 && visibleThroughParents(view);
       call(widget,"setVisibility",new Class<?>[]{int.class},visible?0:8);
       if(visible && loaded)player.resume();else player.pause();
@@ -668,7 +676,7 @@ public final class AlwaysAnimateNative {
   private static void updateDecoration(Object view,String source,boolean inspectController) {
     WeakReference<Decoration> reference=decorations.get(view);
     Decoration existing=reference==null?null:reference.get();
-    if(!allowed() || !isDecoration(source)) {
+    if(!decorationsAllowed() || !isDecoration(source)) {
       if(existing!=null){existing.close();decorations.remove(view);}return;
     }
     if(inspectController && probeImage(view,"decoration-source",source))return;
@@ -706,7 +714,7 @@ public final class AlwaysAnimateNative {
         setter.setAccessible(true);
         hooks.add(XposedBridge.hookMethod(setter,new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam param) {
-            if(!allowed() || !chatAvatarView(param.thisObject))return;
+            if(!avatarsAllowed() || !chatAvatarView(param.thisObject))return;
             chatSourceSets++;
             if(param.args[0]==null)return;
             String source=param.args[0].toString();
@@ -723,7 +731,7 @@ public final class AlwaysAnimateNative {
             if(decorationView(param.thisObject)) {
               updateDecoration(param.thisObject,param.args[0]==null?null:param.args[0].toString());return;
             }
-            if(!allowed() || !chatAvatarView(param.thisObject))return;
+            if(!avatarsAllowed() || !chatAvatarView(param.thisObject))return;
             probeImage(param.thisObject,"avatar-source",param.args[0]==null?null:param.args[0].toString());
             try {
               Object controller=viewController(param.thisObject);
@@ -753,7 +761,7 @@ public final class AlwaysAnimateNative {
       bind.setAccessible(true);
       hooks.add(XposedBridge.hookMethod(bind,new XC_MethodHook() {
         protected void beforeHookedMethod(MethodHookParam param) {
-          if(!allowed())return;
+          if(!avatarsAllowed())return;
           chatBinds++;
           try{rewriteMessage(param.args[0]);}catch(Exception e){errors++;}
           writeStatus(false);
@@ -798,7 +806,7 @@ public final class AlwaysAnimateNative {
       getter.setAccessible(true);
       hooks.add(XposedBridge.hookMethod(getter,new XC_MethodHook() {
         protected void afterHookedMethod(MethodHookParam param) {
-          if(!allowed() || param.hasThrowable() || Boolean.TRUE.equals(probing.get()))return;
+          if(!avatarsAllowed() || param.hasThrowable() || Boolean.TRUE.equals(probing.get()))return;
           WeakReference<ImageProbe> reference=controllerProbes.get(param.thisObject);
           ImageProbe probe=reference==null?null:reference.get();
           if(probe!=null) {
@@ -814,7 +822,7 @@ public final class AlwaysAnimateNative {
       }));
       hooks.add(XposedBridge.hookMethod(attach, new XC_MethodHook() {
         protected void beforeHookedMethod(MethodHookParam param) {
-          if(allowed())prepareController(param.thisObject);
+          if(avatarsAllowed())prepareController(param.thisObject);
         }
         protected void afterHookedMethod(MethodHookParam param) {
           WeakReference<ImageProbe> reference=controllerProbes.get(param.thisObject);
@@ -835,9 +843,34 @@ public final class AlwaysAnimateNative {
     }
     decorationCreates=decorationLoads=decorationReady=decorationErrors=decorationFrameCount=decorationRetries=0;
     resolveDecorations(ctx);
+    installPause(ctx);
     installChatHooks(ctx);
     installChatImageSetters(ctx);
     writeStatus(true);
+  }
+  // The pause after opening a chat, server, channel or the DM list (asked for by the JavaScript half) and while scrolling.
+  private static void installPause(PluginScope ctx) {
+    allowed();
+    AnimationPause.install(hooks);
+    try {
+      Object bridge=call(ctx,"getBridge");
+      Method register=bridge.getClass().getMethod("registerMethod",String.class,Function1.class);
+      register.invoke(bridge,"marklong.alwaysanimate.pause",new Function1<List<?>,Object>() {
+        public Object invoke(List<?> args) {
+          Object ms=args!=null && args.size()>0?args.get(0):null;
+          if(ms instanceof Number)AnimationPause.pauseFor(((Number)ms).longValue());
+          return Boolean.TRUE;
+        }
+      });
+      register.invoke(bridge,"marklong.alwaysanimate.scroll",new Function1<List<?>,Object>() {
+        public Object invoke(List<?> args) {
+          Object on=args!=null && args.size()>0?args.get(0):null;
+          if(on instanceof Boolean)AnimationPause.scrollOn=(Boolean)on;
+          return Boolean.TRUE;
+        }
+      });
+      detail+=";pause-bridge=ready";
+    }catch(Throwable e){detail+=";pause-bridge-unavailable="+e.getClass().getSimpleName();}
   }
   private static void writeStatus(boolean force) {
     long now = System.currentTimeMillis();
@@ -850,6 +883,7 @@ public final class AlwaysAnimateNative {
       json=json.substring(0,json.length()-1)+",\"decorationState\":\""+decorationState+"\",\"decorationViews\":"+decorationCreates+",\"decorationLoads\":"+decorationLoads+",\"decorationLoaded\":"+decorationReady+",\"decorationErrors\":"+decorationErrors+",\"decorationRetries\":"+decorationRetries+"}";
       json=json.substring(0,json.length()-1)+",\"decorationDetail\":\""+decorationDetail.replace("\\","\\\\").replace("\"","\\\"").replace("\n"," ").replace("\r"," ")+"\"}";
       json=json.substring(0,json.length()-1)+",\"decorationFrameCount\":"+decorationFrameCount+"}";
+      json=json.substring(0,json.length()-1)+","+AnimationPause.status()+"}";
       json=json.substring(0,json.length()-1)+",\"chatImageReport\":\""+imageReportText().replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n").replace("\r","")+"\"}";
       OutputStream out = new FileOutputStream(new File(storageDir,"native-avatar-status.json"));
       try { out.write(json.getBytes("UTF-8")); } finally { out.close(); }
@@ -886,6 +920,7 @@ public final class AlwaysAnimateNative {
     }
     decorations.clear();
     BundledFramePlayer.clearCache();
+    AnimationPause.dispose();
     decorationState="stopped";
     for(Map.Entry<Object,ProbeTask> item:new ArrayList<Map.Entry<Object,ProbeTask>>(probeTasks.entrySet()))
       try{call(item.getKey(),"removeCallbacks",new Class<?>[]{Runnable.class},item.getValue());}catch(Exception ignored){}

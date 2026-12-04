@@ -14,7 +14,9 @@ w() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf %
 trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/stubs" "$out/classes" "$plugin/android"
 "$JAVA_HOME/bin/javac" --release 8 -Xlint:-options -nowarn -d "$(w "$out/stubs")" $(find "$here/compile-stubs" -name '*.java')
-"$JAVA_HOME/bin/javac" --release 8 -Xlint:-options -nowarn -cp "$(w "$out/stubs")" -d "$(w "$out/classes")" "$here/AlwaysAnimateNative.java" "$here/ApngFrames.java" "$here/BundledFramePlayer.java"
+# AnimationPause uses Android classes directly, so android.jar is on the class path (it is not packaged).
+sep=":"; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) sep=";";; esac
+"$JAVA_HOME/bin/javac" --release 8 -Xlint:-options -nowarn -cp "$(w "$ANDROID_JAR")$sep$(w "$out/stubs")" -d "$(w "$out/classes")" "$here/AlwaysAnimateNative.java" "$here/ApngFrames.java" "$here/BundledFramePlayer.java" "$here/AnimationPause.java"
 (cd "$out/classes" && "$JAVA_HOME/bin/jar" cf "$(w "$out/classes.jar")" .)
 "$JAVA_HOME/bin/java" -cp "$(w "$R8_JAR")" com.android.tools.r8.D8 --release --min-api 24 --lib "$(w "$ANDROID_JAR")" --classpath "$(w "$out/stubs")" --output "$(w "$out/dex.zip")" "$(w "$out/classes.jar")"
 cp "$out/dex.zip" "$plugin/android/always-animate.jar"

@@ -8,8 +8,13 @@
  * Uses Valenced's documented runtime API; no desktop webpack patches.
  */
   'use strict';
-  var VERSION = '4.1.5';
-  var defaults = { images: true, emojis: true, stickers: true, cosmetics: true, gifs: true, motion: true };
+  var VERSION = '4.2.0';
+  var defaults = { images: true, emojis: true, stickers: true, cosmetics: true, gifs: true, motion: true, pauseSeconds: 0, pauseScroll: false };
+  // 4.2.0 splits "Avatars & frames" (images) and "Nameplates & roles" (cosmetics) into one switch per kind. A switch never
+  // set yet follows the old one, so whoever turned the old one off keeps it off.
+  var LEGACY = { avatars: 'images', decorations: 'images', serverIcons: 'images', banners: 'images', nameplates: 'cosmetics', roles: 'cosmetics' };
+  var IMAGE_GROUPS = ['avatars', 'decorations', 'serverIcons', 'banners'];
+  var PAUSE_CHOICES = [0, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5];
   var storage;
   var stats = {};
   var retryNativeBridges;
@@ -25,7 +30,31 @@
   var NO_FLAGS = ['disableAnimation', 'disableAnimations', 'forceStatic'];
 
   function enabled(key) {
-    return !storage || !storage.cache || storage.cache[key] !== false;
+    var saved = storage && storage.cache;
+    if (!saved) return true;
+    if (saved[key] === false) return false;
+    if (saved[key] === undefined && LEGACY[key] && saved[LEGACY[key]] === false) return false;
+    return true;
+  }
+  // Whether any kind of picture (avatars, decorations, server icons, banners) is animated.
+  function anyImage() {
+    for (var i = 0; i < IMAGE_GROUPS.length; i++) if (enabled(IMAGE_GROUPS[i])) return true;
+    return false;
+  }
+  function pauseSeconds() {
+    var value = storage && storage.cache && storage.cache.pauseSeconds;
+    return typeof value === 'number' && value > 0 ? Math.min(value, 5) : 0;
+  }
+
+  // Which switch a Discord picture address belongs to, or '' for any other address.
+  var CDN = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//i;
+  function urlGroup(url) {
+    if (typeof url !== 'string' || !CDN.test(url)) return '';
+    if (/\/(?:avatar-decoration-presets|media\/v1\/collectibles-shop)\//i.test(url)) return 'decorations';
+    if (/^https:\/\/[^/]+\/(?:avatars\/|guilds\/[^/]+\/users\/[^/]+\/avatars\/)/i.test(url)) return 'avatars';
+    if (/^https:\/\/[^/]+\/icons\//i.test(url)) return 'serverIcons';
+    if (/^https:\/\/[^/]+\/(?:banners\/|guilds\/[^/]+\/users\/[^/]+\/banners\/)/i.test(url)) return 'banners';
+    return '';
   }
 
   function animatedDecorationURL(url) {
@@ -50,6 +79,8 @@
   // Never guess that a static avatar, external image or attachment has a GIF.
   function animatedURL(url) {
     if (typeof url !== 'string') return url;
+    var kind = urlGroup(url);
+    if (!kind || !enabled(kind)) return url;
     var decoration = animatedDecorationURL(url);
     if (decoration !== url) return decoration;
     if (!/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:avatars\/|icons\/|banners\/|guilds\/[^/]+\/users\/[^/]+\/(?:avatars|banners)\/)/i.test(url)) return url;
@@ -105,7 +136,10 @@
     // A row with a nameplate behind it (UserNameplateRow in the member list) hands its other props to the card it is drawn
     // on: an extra prop there changes the card, so rows are left alone. The nameplate inside is changed instead.
     var named = MEDIA_NAME.test(name) && !/nameplate.*row/i.test(name);
-    info = { named: named, group: !named ? '' : /emoji/i.test(name) ? 'emojis' : /nameplate|gradient/i.test(name) ? 'cosmetics' : 'images',
+    info = { named: named, group: !named ? '' : /emoji/i.test(name) ? 'emojis' : /nameplate/i.test(name) ? 'nameplates' :
+      /gradient/i.test(name) ? 'roles' : /decoration/i.test(name) ? 'decorations' : /guildicon|servericon/i.test(name) ? 'serverIcons' :
+      /banner/i.test(name) ? 'banners' : 'avatars',
+      image: named && !/emoji|nameplate|gradient/i.test(name),
       plate: /^nameplate(inner)?$/i.test(name) };
     if (typeInfo && (typeof type === 'function' || typeof type === 'object')) { try { typeInfo.set(type, info); } catch (_) {} }
     return info;
@@ -164,7 +198,7 @@
       var hasSource = false;
       for (var s = 0; s < sourceKeys.length; s++) { if (props[sourceKeys[s]] !== undefined) { hasSource = true; break; } }
       if (!hasSource) return props;
-      if (!enabled('images')) return props;
+      if (!anyImage()) return props;
       var imageProps = props;
       sourceKeys.forEach(function (key) {
         var mapped = mapSource(props[key]);
@@ -193,13 +227,13 @@
     NO_FLAGS.forEach(function (key) {
       if (typeof props[key] === 'boolean') set(key, false);
     });
-    if (group === 'cosmetics' && typeof props.loop === 'boolean') set('loop', true);
+    if ((group === 'nameplates' || group === 'roles') && typeof props.loop === 'boolean') set('loop', true);
     // An animated nameplate is drawn by a native picture player that takes the touches of the row it is the background
     // of (the member list), which Discord's still one does not: it only shows, so touches go through it.
     if (info.plate && props.nameplate && !(Array.isArray(props.style) && props.style[1] === NO_TOUCH)) {
       set('style', [props.style, NO_TOUCH]);
     }
-    if (group === 'images') {
+    if (info.image) {
       sourceKeys.forEach(function (key) {
         if (props[key] !== undefined) set(key, mapSource(props[key]));
       });
@@ -207,6 +241,15 @@
     if (next !== props) stats.renders = (stats.renders || 0) + 1;
     return next;
   }
+
+  // The Android part (source/android/AnimationPause.java) does the pausing. Calls to it never throw: without it they do nothing.
+  function callNative(name, args) {
+    try {
+      var result = valenced.modules.native.callNativeMethod(name, args);
+      if (result && typeof result.catch === 'function') result.catch(function () { stats.nativeCallErrors = (stats.nativeCallErrors || 0) + 1; });
+    } catch (_) { stats.nativeCallErrors = (stats.nativeCallErrors || 0) + 1; }
+  }
+  function sendScroll(on) { callNative('marklong.alwaysanimate.scroll', [!!on]); }
 
   // Makes the screens that are already drawn draw their pictures again (server list, profile pictures...).
   function refreshPictures() {
@@ -244,10 +287,14 @@
     var colours = light ? { text: '#202127', muted: '#626671', card: '#f2f3f5', line: '#dcdfe5' } :
       { text: '#f2f3f5', muted: '#b5bac1', card: '#25262c', line: '#3b3e46' };
     var features = [
-      { key: 'images', label: 'Avatars & frames', detail: 'Chat avatars, decorations, server icons and banners.' },
+      { key: 'avatars', label: 'Avatars', detail: 'Profile pictures, in the chat and everywhere else.' },
+      { key: 'decorations', label: 'Avatar decorations', detail: 'Decorations (ears and frames) around profile pictures.' },
+      { key: 'serverIcons', label: 'Server icons', detail: 'Animated server icons in the server list.' },
+      { key: 'banners', label: 'Banners', detail: 'Profile and server banners.' },
       { key: 'emojis', label: 'Emoji', detail: 'Animated emoji in chat and custom statuses.' },
       { key: 'stickers', label: 'Stickers', detail: 'Keep animated stickers looping in chat.' },
-      { key: 'cosmetics', label: 'Nameplates & roles', detail: 'Nameplates and gradient roles, where supported.' },
+      { key: 'nameplates', label: 'Nameplates', detail: 'Nameplates behind names in the member and DM lists.' },
+      { key: 'roles', label: 'Gradient roles', detail: 'Gradient role colours, where supported.' },
       { key: 'gifs', label: 'GIFs', detail: 'GIFs play by themselves.' },
       { key: 'motion', label: 'Ignore \u201cReduce motion\u201d', detail: 'Keep animations on when Discord or Game Mode asks to reduce motion.' }
     ];
@@ -268,8 +315,20 @@
     function change(key, value) {
       var patch = {}; patch[key] = value;
       storage.set(patch);
-      if (key === 'images' && retryNativeImage) retryNativeImage();
+      if (IMAGE_GROUPS.indexOf(key) >= 0 && retryNativeImage) retryNativeImage();
+      if (key === 'pauseScroll') sendScroll(value);
       redraw(function (value) { return value + 1; });
+    }
+    var seconds = pauseSeconds();
+    function choice(value) {
+      var on = seconds === value;
+      var label = value ? String(value) + ' s' : 'Off';
+      return h(RN.Pressable, { key: 'pause-' + value, onPress: function () { change('pauseSeconds', value); },
+        accessibilityRole: 'button', accessibilityLabel: value ? 'Pause for ' + value + (value === 1 ? ' second' : ' seconds') : 'No pause',
+        accessibilityState: { selected: on },
+        style: { paddingVertical: 7, paddingHorizontal: 12, borderRadius: 16, borderWidth: 1,
+          borderColor: on ? '#5865f2' : colours.line, backgroundColor: on ? '#5865f2' : 'transparent' } },
+        h(RN.Text, { style: { color: on ? '#ffffff' : colours.text, fontSize: 13, fontWeight: '600' } }, label));
     }
     function report() {
       return JSON.stringify({ build: VERSION, android: native[0], javascript: stats }, null, 2);
@@ -349,6 +408,24 @@
         notice[1](done ? 'Pictures refreshed.' : 'Could not refresh. Switch server or restart Discord.');
         if (!expanded[0]) expanded[1](true);
       })),
+      text('PERFORMANCE', true, { fontSize: 11, fontWeight: '700', letterSpacing: 1, marginTop: 24, marginBottom: 9, marginLeft: 4 }),
+      group([
+        h(RN.View, { key: 'pause', style: { padding: 16 } },
+          text('Pause when switching', false, { fontWeight: '600', lineHeight: 22 }),
+          text('Stops all animations for a moment after you open or close a chat, switch server, channel or DM, or open the DM list, so the new screen opens without lag.', true, { marginTop: 4, lineHeight: 18 }),
+          h(RN.View, { style: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 } }, PAUSE_CHOICES.map(choice))),
+        Design.TableSwitchRow ? h(Design.TableSwitchRow, { key: 'scroll', label: 'Pause while scrolling',
+          subLabel: 'Animations stop while a list or chat scrolls and start again as soon as it stops.',
+          value: !!(storage && storage.cache && storage.cache.pauseScroll),
+          onValueChange: function (value) { change('pauseScroll', value); }, accessibilityLabel: 'Pause while scrolling' }) :
+        h(RN.View, { key: 'scroll', style: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 16, paddingVertical: 15,
+          borderTopWidth: 1, borderTopColor: colours.line } },
+          h(RN.View, { style: { flex: 1 } }, text('Pause while scrolling', false, { fontWeight: '600', lineHeight: 22 }),
+            text('Animations stop while a list or chat scrolls and start again as soon as it stops.', true, { marginTop: 4, lineHeight: 18 })),
+          h(RN.Switch, { value: !!(storage && storage.cache && storage.cache.pauseScroll),
+            onValueChange: function (value) { change('pauseScroll', value); }, accessibilityLabel: 'Pause while scrolling' }))
+      ], 'performance'),
+      text('Pausing needs the plugin\u2019s Android part (shown as Pause in Troubleshooting).', true, { marginTop: 10, marginHorizontal: 4, lineHeight: 18 }),
       text('SUPPORT', true, { fontSize: 11, fontWeight: '700', letterSpacing: 1, marginTop: 24, marginBottom: 9, marginLeft: 4 }),
       group([
         h(RN.Pressable, { key: 'expand', onPress: function () { expanded[1](!expanded[0]); }, accessibilityRole: 'button',
@@ -362,6 +439,9 @@
           detail('Frame player', data && data.decorationState === 'ready' ? 'Ready' : loading[0] ? 'Checking' : 'Unavailable'),
           detail('Frame images loaded', data && data.decorationLoaded || 0),
           detail('Frame retries', data && data.decorationRetries || 0),
+          detail('Pause', data && data.pauseState === 'ready' ? (data.pausing ? 'Pausing now' : 'Ready') + ' \u00b7 ' + (data.pauses || 0) + ' + ' + (data.scrollPauses || 0) + ' scroll' :
+            loading[0] ? 'Checking' : 'Unavailable'),
+          detail('Animated pictures seen', data && data.animatedSeen || 0),
           detail('Playback errors', (data && data.errors || 0) + (data && data.decorationErrors || 0) + (stats.errors || 0)),
           h(RN.View, { style: { flexDirection: 'row', gap: 10, marginTop: 10 } },
             h(RN.View, { style: { flex: 1 } }, button('Copy report', copyReport, loading[0])),
@@ -416,7 +496,7 @@
           if (hook(mod, 'setFastImageApngEnabled', 'before', function (args) {
             if (sendingImageFlag || !active) return args;
             if (typeof args[0] === 'boolean') imageManagerDesired = args[0];
-            if (!enabled('images')) return args;
+            if (!anyImage()) return args;
             stats.apngOverrides = (stats.apngOverrides || 0) + (args[0] === true ? 0 : 1);
             var next = args.slice(); next[0] = true; return next;
           })) stats.apngHook = true;
@@ -432,7 +512,7 @@
             connectImageManager(RN.TurboModuleRegistry.get('NativeImageManagerModule')); } catch (_) {}
         }
         if (!imageManager) return;
-        var value = enabled('images') ? true : imageManagerDesired;
+        var value = anyImage() ? true : imageManagerDesired;
         if (typeof value !== 'boolean') return;
         try {
           sendingImageFlag = true;
@@ -478,7 +558,7 @@
         return undefined;
       }
       function withChatDecoration(message) {
-        if (!enabled('images') || !message || typeof message !== 'object' || Array.isArray(message)) return message;
+        if (!enabled('decorations') || !message || typeof message !== 'object' || Array.isArray(message)) return message;
         // Only native message records: never add schema fields to arbitrary
         // author objects, text AST nodes, image attachments or embeds.
         if (!Object.prototype.hasOwnProperty.call(message, 'avatarURL') &&
@@ -589,14 +669,14 @@
             }
             // Only the strings of avatar fields are ever changed.
             if (!avatarContext) return value;
-            if (!enabled('images')) return value;
+            if (!enabled('avatars') && !enabled('decorations')) return value;
             if (avatarContext) {
               stats.bridgeAvatarFields = (stats.bridgeAvatarFields || 0) + 1;
               if (/^a_[a-z0-9_]+$/i.test(value)) stats.bridgeHashes = (stats.bridgeHashes || 0) + 1;
               if (/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:avatars\/|guilds\/[^/]+\/users\/[^/]+\/avatars\/)/i.test(value) && !/\/a_/.test(value)) stats.bridgeStatic = (stats.bridgeStatic || 0) + 1;
             }
             if (avatarContext) {
-              var decoratedURL = animatedDecorationURL(value);
+              var decoratedURL = enabled('decorations') ? animatedDecorationURL(value) : value;
               if (decoratedURL !== value) { stats.decorationURLChanges = (stats.decorationURLChanges || 0) + 1; return decoratedURL; }
             }
             if (!avatarContext || !/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:avatars\/|guilds\/[^/]+\/users\/[^/]+\/avatars\/)/i.test(value) || !/\/a_[a-z0-9_]+\./i.test(value)) return value;
@@ -642,7 +722,7 @@
       function attachChatBridge(mod) {
         if (!active || !mod || typeof mod.updateRows !== 'function') return;
         if (hook(mod, 'updateRows', 'before', function (args) {
-          if (!active || (!enabled('images') && !enabled('emojis') && !enabled('stickers'))) return args;
+          if (!active || (!enabled('avatars') && !enabled('decorations') && !enabled('emojis') && !enabled('stickers'))) return args;
           stats.bridgeCalls = (stats.bridgeCalls || 0) + 1;
           try {
             var payload = rewriteChatPayload(args[1]);
@@ -672,7 +752,7 @@
         }, function () { return 'alwaysAnimate.userAvatarModel'; });
         api.cleanup(finders.getModules(withUserAvatarModel(), function (User) {
           if (hook(User.prototype, 'getAvatarURL', 'after', function (result) {
-            return active && enabled('images') ? mapSource(result) : result;
+            return active && enabled('avatars') ? mapSource(result) : result;
           })) stats.userModels = (stats.userModels || 0) + 1;
         }));
       }
@@ -683,7 +763,7 @@
         var avatar = mod.default;
         if (avatar && typeof avatar.type === 'function') {
           if (hook(avatar, 'type', 'before', function (args) {
-            if (!active || !enabled('images') || !args[0]) return args;
+            if (!active || !enabled('avatars') || !args[0]) return args;
             var next = args.slice();
             next[0] = Object.assign({}, args[0], { animate: true });
             stats.renders = (stats.renders || 0) + 1;
@@ -700,7 +780,7 @@
         var image = mod.default;
         if (!image || typeof image.type !== 'function') return;
         if (hook(image, 'type', 'before', function (args) {
-          if (!active || !enabled('images') || !args[0]) return args;
+          if (!active || !enabled('avatars') || !args[0]) return args;
           var cutouts = nativeCutouts(args[0], mod);
           if (!cutouts) return args;
           var next = args.slice();
@@ -712,7 +792,7 @@
       api.cleanup(finders.getModules(filters.withName('GuildIcon'), function (GuildIcon) {
         if (!active || !GuildIcon.prototype) return;
         if (hook(GuildIcon.prototype, 'render', 'instead', function (args, original) {
-          if (!active || !enabled('images')) return original.apply(this, args);
+          if (!active || !enabled('serverIcons')) return original.apply(this, args);
           var previous = this.props;
           this.props = Object.assign({}, previous, { animate: true });
           stats.renders = (stats.renders || 0) + 1;
@@ -729,7 +809,7 @@
           var unpatch;
           try {
             unpatch = patcher.before(mod, key, function (args) {
-              if (!active || !enabled('images')) return args;
+              if (!active || !enabled(key === 'getAvatarDecorationURL' ? 'decorations' : 'avatars')) return args;
               var next = args.slice();
               if (key === 'getUserAvatarURL') next[1] = true;
               else if (args[0] && typeof args[0] === 'object')
@@ -795,7 +875,7 @@
           if (out === message) out = Object.assign({}, message);
           out[key] = value;
         }
-        if (enabled('images')) {
+        if (anyImage()) {
           ['avatarURL', 'guildAvatarURL', 'avatarDecorationURL'].forEach(function (key) {
             if (typeof message[key] === 'string') set(key, animatedURL(message[key]));
           });
@@ -863,7 +943,7 @@
         api.cleanup(finders.getModules(filters.withProps(key), function (mod) {
           if (!active) return;
           if (hook(mod, key, 'after', function (result) {
-            var next = active && enabled('images') ? mapSource(result) : result;
+            var next = active && anyImage() ? mapSource(result) : result;
             if (next !== result) stats.urlChanges = (stats.urlChanges || 0) + 1;
             return next;
           })) stats.urls++;
@@ -937,6 +1017,44 @@
           stats.lastError = 'Reduce motion: ' + String(error && error.message || error);
         }
 
+        // Pause when switching: opening or closing a chat and opening the DM list change the screen (the root navigator's
+        // "state" event, counted only when the screen shown changes); switching server, channel or DM selects a channel.
+        function pauseNow(reason) {
+          var seconds = pauseSeconds();
+          if (!active || !seconds) return;
+          stats.pauseRequests = (stats.pauseRequests || 0) + 1;
+          stats.lastPause = reason;
+          callNative('marklong.alwaysanimate.pause', [Math.round(seconds * 1000)]);
+        }
+        try {
+          api.cleanup(valenced.discord.flux.onFluxEventDispatched('CHANNEL_SELECT', function (payload) {
+            pauseNow('channel');
+            return payload;
+          }));
+        } catch (error) {
+          stats.errors++;
+          stats.lastError = 'CHANNEL_SELECT: ' + String(error && error.message || error);
+        }
+        var watchedRefs = new WeakSet();
+        var lastScreen = '';
+        api.cleanup(finders.getModules(filters.withProps('getRootNavigationRef'), function (mod) {
+          if (!active) return;
+          var ref;
+          try { ref = mod.getRootNavigationRef(); } catch (_) {}
+          if (!ref || typeof ref.addListener !== 'function' || watchedRefs.has(ref)) return;
+          watchedRefs.add(ref);
+          stats.navigation = true;
+          var off = ref.addListener('state', function () {
+            var route;
+            try { route = typeof ref.getCurrentRoute === 'function' ? ref.getCurrentRoute() : null; } catch (_) {}
+            var screen = route ? String(route.key || route.name || '') : '';
+            if (screen && screen === lastScreen) return;
+            lastScreen = screen;
+            pauseNow('screen');
+          });
+          if (typeof off === 'function') api.cleanup(off);
+        }));
+
         // The server list and other screens were drawn before the plugin was in place: draw them again.
         if (typeof setTimeout === 'function') {
           var timers = [1500, 5000].map(function (ms) { return setTimeout(refreshPictures, ms); });
@@ -949,6 +1067,7 @@
       if (storage && typeof storage.get === 'function') await storage.get();
       if (retryNativeBridges) retryNativeBridges();
       if (retryNativeImage) retryNativeImage();
+      sendScroll(!!(storage && storage.cache && storage.cache.pauseScroll));
     },
     SettingsComponent: SettingsComponent
   }) };
